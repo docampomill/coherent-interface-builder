@@ -38,18 +38,33 @@
           {% endfor %}
         </select>
       </label>
-      <fieldset class="seg three">
+      <div class="grid2">
+        <fieldset class="seg">
+          <legend>Termination</legend>
+          <label><input type="radio" name="termination" value="none" checked><span>None</span><small>bare</small></label>
+          <label><input type="radio" name="termination" value="O"><span>O</span><small>both sides</small></label>
+        </fieldset>
+        <label>O site (presets)
+          <select id="o_site">
+            <option value="fcc">fcc hollow · free of the two layers below</option>
+            <option value="hcp">hcp hollow · over the C/N</option>
+            <option value="atop">atop · over the outer M</option>
+          </select>
+        </label>
+      </div>
+      <fieldset class="seg four">
         <legend>Stacking</legend>
         <label><input type="radio" name="stacking" value="auto"><span>Auto</span><small>lowest MACE energy</small></label>
         <label><input type="radio" name="stacking" value="ABC" checked><span>A<i>β</i>C</span><small>octahedral</small></label>
         <label><input type="radio" name="stacking" value="ABA"><span>A<i>β</i>A</span><small>trigonal prismatic</small></label>
+        <label><input type="radio" name="stacking" value="custom"><span>Custom</span><small>sites below</small></label>
       </fieldset>
       <p class="hint" id="stackingAuto" hidden></p>
-      <fieldset class="seg">
-        <legend>Orientation about z</legend>
-        <label><input type="radio" name="mxene_rotation" value="0" checked><span>0°</span><small>C right of A</small></label>
-        <label><input type="radio" name="mxene_rotation" value="180"><span>180°</span><small>B ↔ C, C left of A</small></label>
-      </fieldset>
+      <div class="grid2">
+        <label>Sites, bottom → top <input id="sites" type="text" spellcheck="false" autocapitalize="characters"></label>
+        <label>a (Å) <input id="mxene_a" type="number" step="0.001" min="0"></label>
+      </div>
+      <p class="hint">One letter A, B or C per layer, O layers included, starting with A (the reference). A preset writes it; typing one selects Custom. An empty a takes the spreadsheet's.</p>
       <p class="hint" id="mxeneSource"></p>
     </section>
 
@@ -67,6 +82,7 @@
         </label>
         <label>Layers, (111) planes <input id="metal_layers" type="number" step="1" min="1" max="40"></label>
       </div>
+      <label>a, cubic (Å) <input id="metal_a" type="number" step="0.001" min="0"></label>
       <div class="grid2">
         <label>First layer site
           <select id="metal_site">
@@ -76,8 +92,8 @@
         </label>
         <label>Stacking
           <select id="metal_stacking">
-            <option value="ABC">A → B → C · continues an MXene at 0°</option>
-            <option value="ACB">A → C → B · continues an MXene at 180°</option>
+            <option value="ABC">A → B → C</option>
+            <option value="ACB">A → C → B</option>
           </select>
         </label>
       </div>
@@ -215,7 +231,7 @@
       <div class="scroll">
         <table>
           <thead><tr><th></th><th class="num">MXene replicas</th><th class="num">Metal replicas</th><th class="num">Box (Å)</th><th class="num">MXene strain</th></tr></thead>
-          <tbody id="matchBody"></tbody>
+          <tbody id="supercellBody"></tbody>
         </table>
       </div>
     </section>

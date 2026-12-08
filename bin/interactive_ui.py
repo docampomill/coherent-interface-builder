@@ -70,16 +70,21 @@ def check(name, label):
 
 # ---------- inputs, in the sections of the web app ----------
 f = dict(
-    mxene=choice("mxene", "MXene"),
+    mxene=choice("mxene", "MXene", layout=HALF),
+    termination=toggle("termination", "Termination", [("None", "none"), ("O · both sides", "O")]),
+    o_site=choice("o_site", "O site (presets)", [("fcc hollow · free of the two layers below", "fcc"),
+                  ("hcp hollow · over the C/N", "hcp"), ("atop · over the outer M", "atop")], HALF),
     stacking=toggle("stacking", "Stacking", [("Auto · lowest MACE energy", "auto"), ("AβC · octahedral", "ABC"),
-                                             ("AβA · trigonal prismatic", "ABA")]),
-    mxene_rotation=toggle("mxene_rotation", "Orientation about z", [("0° · C right of A", 0), ("180° · B ↔ C", 180)]),
+                                             ("AβA · trigonal prismatic", "ABA"), ("Custom · sites", "custom")]),
+    sites=w.Text(value=value("sites"), description="Sites, bottom → top", style=STYLE, layout=HALF,
+                 continuous_update=False),        # built on Enter or leaving the field, not per keystroke
+    mxene_a=number("mxene_a", "MXene a (Å, 0 = sheet)", 0.001),
     metal=choice("metal", "Metal", layout=HALF),
+    metal_a=number("metal_a", "Metal a (Å, 0 = sheet)", 0.001),
     metal_layers=number("metal_layers", "Layers, (111) planes", 1),
     metal_site=choice("metal_site", "First layer site", [("auto · free of the top two MXene layers", "auto"),
                       ("A · over the bottom MXene layer", "A"), ("B", "B"), ("C", "C")], HALF),
-    metal_stacking=choice("metal_stacking", "Stacking", [("A → B → C · continues an MXene at 0°", "ABC"),
-                          ("A → C → B · continues an MXene at 180°", "ACB")], HALF),
+    metal_stacking=choice("metal_stacking", "Stacking", [("A → B → C", "ABC"), ("A → C → B", "ACB")], HALF),
     gap=number("gap", "Gap (Å)"),
     shift_x=number("shift_x", "Shift x (Å)"),
     shift_y=number("shift_y", "Shift y (Å)"),
@@ -122,8 +127,10 @@ def section(step, title, *children, hint=None):
 
 row = lambda *c: w.HBox(c, layout=w.Layout(justify_content="space-between", flex_flow="row wrap"))
 form = w.VBox([
-    section(1, "MXene", f["mxene"], f["stacking"], f["mxene_rotation"]),
-    section(2, "Metal", row(f["metal"], f["metal_layers"]), row(f["metal_site"], f["metal_stacking"]), optimize_button,
+    section(1, "MXene", row(f["mxene"], f["mxene_a"]), f["termination"], f["o_site"], f["stacking"], f["sites"],
+            hint="Sites: one letter A, B or C per layer, O layers included, starting with A (the reference). A preset "
+                 "writes it; typing one selects Custom. a = 0 takes the spreadsheet's."),
+    section(2, "Metal", row(f["metal"], f["metal_layers"]), row(f["metal_a"]), row(f["metal_site"], f["metal_stacking"]), optimize_button,
             scan_view, hint="Optimize tries the first layer on A, B and C with each stacking, in the mode and with the MACE "
                             "settings of the Relaxation section, then selects the lowest energy."),
     section(3, "Location", row(f["gap"], f["vacuum"]), row(f["shift_x"], f["shift_y"]), row(f["tol"], f["max_replicas"]),
@@ -148,13 +155,25 @@ tables, files = w.HTML(), w.HTML()
 results = w.VBox([readout, w.HBox([view, repeat]), w.HBox([show, show_cell]), viewer, tables, files],
                  layout=w.Layout(flex="1 1 560px", min_width="0"))
 state = dict(outputs=None, built=None, relaxed=None, auto=None)     # auto: last stacking = auto result, with its MXene
-quiet = dict(stacking=False)                                         # selecting the stacking auto found: no rebuild
+quiet = dict(stacking=False, sites=False, mxene_a=False, metal_a=False)   # set by the code, not the user: no rebuild
+
+
+def set_quietly(name, value):
+    quiet[name] = True
+    try:
+        f[name].value = value
+    finally:
+        quiet[name] = False
 
 
 def collect(relax, optimize=False):
     inputs = getSimToolInputs(loc)
     for name, widget in f.items():
         getattr(inputs, name).value = widget.value
+    sheet = state["outputs"]                                            # the sheet's a goes as 0, as in the Sim2L default
+    for name, part in (("mxene_a", "mxene"), ("metal_a", "metal")):
+        if sheet and f[name].value == sheet[part]["a_sheet"]:
+            getattr(inputs, name).value = 0.0
     inputs.run_relaxation.value = relax
     inputs.optimize_metal.value = optimize
     return inputs
@@ -197,7 +216,7 @@ def scan_table(scan):
 
 def render():
     o = state["outputs"]
-    mx, mt, it, m = o["mxene"], o["metal"], o["interface"], o["match"]
+    mx, mt, it, m = o["mxene"], o["metal"], o["interface"], o["supercell"]
     label = lambda e, s: GREEK[s] if e in ("C", "N") else s
     seq = " ".join(f"{e}({label(e, s)})" for e, s in zip(mx["layers"], mx["sites"])) + " &nbsp;|&nbsp; " + \
           " ".join(f"{mt['symbol']}({s})" for s in mt["sites"])
@@ -206,8 +225,13 @@ def render():
                      f"<p style='font-family:monospace;margin:0.3em 0'>{seq}</p><p>"
                      + "".join(chip(c) for c in [it["formula"], f"{it['n_atoms']} atoms", f"{bx:.2f} × {by:.2f} × {bz:.2f} Å",
                                                  f"εx {pct(m['x']['strain'])}", f"εy {pct(m['y']['strain'])}"])
-                     + f"</p><small style='color:#666'>MXene a = {mx['a']} Å ({html.escape(mx['source'])}); "
-                       f"{mt['name']} a = {mt['a']} Å ({html.escape(mt['source'])})</small>")
+                     + f"</p><small style='color:#666'>{sub(mx['formula'])} a = {mx['a']} Å"
+                       + ("" if mx["a"] == mx["a_sheet"] else f" (spreadsheet {mx['a_sheet']} Å)")
+                       + f", {mx['a_row']} row ({html.escape(str(mx['source']))})"
+                       + "".join(f"; {side} O {s}" for side, s in mx["o_sites"].items())
+                       + f"; {mt['name']} a = {mt['a']} Å"
+                       + ("" if mt["a"] == mt["a_sheet"] else f" (spreadsheet {mt['a_sheet']} Å)")
+                       + f" ({html.escape(str(mt['source']))})</small>")
 
     parts = [table("Box", ["", "MXene replicas", "Metal replicas", "Box (Å)", "MXene strain"],
                    [[axis, f"{m[axis]['mxene']} × {mx['cell'][i]:.4f}", f"{m[axis]['metal']} × {mt['cell'][i]:.4f}",
@@ -224,7 +248,7 @@ def render():
         parts.append(table("Stacking, auto", ["", "Energy (eV/f.u.)", "Converged", "FIRE steps"], [
             [name[s] + (" · chosen" if s == a["chosen"] else ""), f"{a['per_formula_unit'][s]:.4f}", a["converged"][s],
              a["n_steps"][s]] for s in ("ABC", "ABA")],
-            f"Free-standing MXene (no metal), ionically relaxed at the spreadsheet a with {html.escape(a['model'])} "
+            f"Free-standing MXene (no metal), ionically relaxed at a = {a['a']} Å with {html.escape(a['model'])} "
             f"({a['head']}{' + D3(BJ)' if a['dispersion'] else ''}); AβA − AβC = {a['delta_per_formula_unit']:.4f} eV/f.u."))
     r, c = o.get("relaxation"), o.get("comparison")
     if r and r.get("single_point"):                    # no relaxed structure, so no comparison
@@ -363,11 +387,12 @@ def run(relax, optimize=False):
         state["outputs"] = summary
         if summary["mxene"].get("stacking_auto"):           # select the stacking it found; no rebuild, the structure has it
             state["auto"] = dict(summary["mxene"]["stacking_auto"], mxene=summary["mxene"]["formula"])
-            quiet["stacking"] = True
-            try:
-                f["stacking"].value = summary["mxene"]["stacking"]
-            finally:
-                quiet["stacking"] = False
+            set_quietly("stacking", summary["mxene"]["stacking"])
+        for name, part in (("mxene_a", "mxene"), ("metal_a", "metal")):   # show the a in use: the arrows step from it
+            if not f[name].value:
+                set_quietly(name, summary[part]["a"])
+        if f["stacking"].value != "custom":               # a preset writes its site string
+            set_quietly("sites", summary["mxene"]["sites_string"])
         scan = summary.get("metal_scan")
         if scan:                                           # select the placement it kept; no rebuild, the structure has it
             for name in ("metal_site", "metal_stacking"):
@@ -439,8 +464,25 @@ for box in MODES:
     box.observe(exclusive, names="value")
 relax_button.on_click(lambda _: run(True))
 optimize_button.on_click(lambda _: run(True, optimize=True))
-for name in ("mxene", "stacking", "mxene_rotation", "metal", "metal_layers", "metal_site", "metal_stacking",
-             "gap", "shift_x", "shift_y", "tol", "max_replicas", "vacuum"):
+def mxene_changed(_):                                  # another layer count: back to a preset, the sheet's a
+    f["o_site"].disabled = f["termination"].value != "O"
+    if f["stacking"].value == "custom":
+        set_quietly("stacking", "ABC")
+    set_quietly("mxene_a", 0.0)
+
+
+def sites_typed(_):
+    if not quiet["sites"]:
+        set_quietly("stacking", "custom")
+
+
+for name in ("mxene", "termination"):
+    f[name].observe(mxene_changed, names="value")     # registered first: runs before the rebuild below
+f["sites"].observe(sites_typed, names="value")
+f["metal"].observe(lambda _: set_quietly("metal_a", 0.0), names="value")
+f["o_site"].disabled = f["termination"].value != "O"
+for name in ("mxene", "termination", "o_site", "stacking", "sites", "mxene_a", "metal", "metal_a", "metal_layers",
+             "metal_site", "metal_stacking", "gap", "shift_x", "shift_y", "tol", "max_replicas", "vacuum", "fixed_layers"):
     f[name].observe(lambda _, name=name: auto.value and not quiet.get(name) and run(False), names="value")
 for name in ("head", "dispersion"):                    # these change the build only through stacking = auto
     f[name].observe(lambda _: auto.value and f["stacking"].value == "auto" and run(False), names="value")

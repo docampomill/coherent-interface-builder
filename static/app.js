@@ -57,12 +57,17 @@ const radio = (name) => document.querySelector(`input[name=${name}]:checked`).va
 function collectInputs() {
   const d = OPTIONS.defaults;
   const num = (id, fallback) => ($(id).value.trim() === "" ? fallback : Number($(id).value));
+  const sheet = (id) => (Number($(id).value) === Number($(id).placeholder) ? 0 : num(id, 0));   // the sheet's a goes as 0
   return {
     mxene: $("mxene").value,
+    termination: radio("termination"),
+    o_site: $("o_site").value,
     stacking: radio("stacking"),
-    mxene_rotation: Number(radio("mxene_rotation")),
+    sites: $("sites").value.trim().toUpperCase(),
+    mxene_a: sheet("mxene_a"),                // 0: the spreadsheet's
     vacuum: num("vacuum", d.vacuum),
     metal: $("metal").value,
+    metal_a: sheet("metal_a"),
     metal_layers: num("metal_layers", d.metal_layers),
     metal_site: $("metal_site").value,
     metal_stacking: $("metal_stacking").value,
@@ -85,9 +90,17 @@ function collectInputs() {
 function applyInputs(given) {
   const p = { ...OPTIONS.defaults, ...given };
   if (given.relax_cell !== undefined && given.single_point === undefined) p.single_point = false;   // a file from before single points
+  const old = /^(.+[CN]\d*)O2$/.exec(p.mxene);   // a file from before terminations: Mo2TiC2O2 = Mo2TiC2 + O
+  if (old && given.termination === undefined) [p.mxene, p.termination] = [old[1], "O"];
+  if (p.sites && given.stacking === undefined) p.stacking = "custom";
   $("mxene").value = p.mxene;
+  document.querySelector(`input[name=termination][value=${p.termination}]`).checked = true;
+  $("o_site").value = p.o_site;
   document.querySelector(`input[name=stacking][value=${p.stacking}]`).checked = true;
-  document.querySelector(`input[name=mxene_rotation][value="${p.mxene_rotation}"]`).checked = true;
+  $("sites").value = p.sites || "";
+  $("mxene_a").value = p.mxene_a || "";
+  $("metal_a").value = p.metal_a || "";
+  oSiteState();
   $("metal").value = p.metal;
   $("metal_site").value = p.metal_site;
   $("metal_stacking").value = p.metal_stacking;
@@ -124,11 +137,21 @@ async function showBuilt() {
     state.auto = { ...o.mxene.stacking_auto, mxene: o.mxene.formula };
     document.querySelector(`input[name=stacking][value=${o.mxene.stacking}]`).checked = true;
   }
+  if (radio("stacking") !== "custom") $("sites").value = o.mxene.sites_string;   // a preset writes its string
+  // The a fields show the value in use, so their arrows step from it; the sheet's value goes back as 0.
+  $("mxene_a").placeholder = o.mxene.a_sheet;
+  $("metal_a").placeholder = o.metal.a_sheet;
+  if ($("mxene_a").value === "") $("mxene_a").value = o.mxene.a;
+  if ($("metal_a").value === "") $("metal_a").value = o.metal.a;
   renderStackingAuto(o);
-  $("mxeneSource").textContent = `a = ${o.mxene.a} Å (${o.mxene.family}, termination ${o.mxene.termination}; ${o.mxene.source}).`;
-  $("metalSource").textContent = `${o.metal.name}, ${o.metal.structure} ${o.metal.space_group}, a = ${o.metal.a} Å, a₁₁₁ = ${fmt(o.metal.a111, 4)} Å, d₁₁₁ = ${fmt(o.metal.d111, 4)} Å (${o.metal.source}).`;
+  const oSites = Object.entries(o.mxene.o_sites).map(([side, s]) => `${side} O ${s}`).join(", ");
+  $("mxeneSource").textContent = `${o.mxene.formula}: a = ${o.mxene.a} Å` + (o.mxene.a === o.mxene.a_sheet ? "" : ` (spreadsheet ${o.mxene.a_sheet} Å)`)
+    + ` from the ${o.mxene.a_row} row (${o.mxene.family}; ${o.mxene.source})` + (oSites ? `; ${oSites}.` : ".");
+  $("metalSource").textContent = `${o.metal.name}, ${o.metal.structure} ${o.metal.space_group}, a = ${o.metal.a} Å`
+    + (o.metal.a === o.metal.a_sheet ? "" : ` (spreadsheet ${o.metal.a_sheet} Å)`)
+    + `, a₁₁₁ = ${fmt(o.metal.a111, 4)} Å, d₁₁₁ = ${fmt(o.metal.d111, 4)} Å (${o.metal.source}).`;
   renderReadout(o);
-  renderMatch(o);
+  renderSupercell(o);
   renderLayers(o);
   renderFiles(o);
   if (state.planes) await loadPlanes(); else draw();
@@ -170,13 +193,13 @@ function renderReadout(o) {
     + `<span class="bar">|</span>` + o.metal.sites.map((s) => `${o.metal.symbol}(${s})`).join(" ");
   const [bx, by, bz] = o.interface.box;
   const chips = [o.interface.formula, `${o.interface.n_atoms} atoms`, `${fmt(bx, 2)} × ${fmt(by, 2)} × ${fmt(bz, 2)} Å`,
-    `εx ${pct(o.match.x.strain)}`, `εy ${pct(o.match.y.strain)}`];
+    `εx ${pct(o.supercell.x.strain)}`, `εy ${pct(o.supercell.y.strain)}`];
   $("chips").replaceChildren(...chips.map((c) => h("span", { class: "chip" }, c)));
 }
 
-function renderMatch(o) {
-  $("matchBody").replaceChildren(...[["x", o.mxene.cell[0], o.metal.cell[0]], ["y", o.mxene.cell[1], o.metal.cell[1]]].map(([axis, Lmx, Lm]) => {
-    const m = o.match[axis];
+function renderSupercell(o) {
+  $("supercellBody").replaceChildren(...[["x", o.mxene.cell[0], o.metal.cell[0]], ["y", o.mxene.cell[1], o.metal.cell[1]]].map(([axis, Lmx, Lm]) => {
+    const m = o.supercell[axis];
     return h("tr", {}, h("td", {}, axis),
       h("td", { class: "num" }, `${m.mxene} × ${fmt(Lmx, 4)}`), h("td", { class: "num" }, `${m.metal} × ${fmt(Lm, 4)}`),
       h("td", { class: "num" }, fmt(m.length, 4)), h("td", { class: "num" }, pct(m.strain)));
@@ -542,15 +565,30 @@ function press(attr, value) {
 
 /* ---------- wiring ---------- */
 
+function oSiteState() { $("o_site").disabled = radio("termination") !== "O"; }
+
 $("form").addEventListener("input", (ev) => {
   const t = ev.target;
   if (["ph", "pk", "pl", "load"].includes(t.id) || t.name === "plane") return;
+  if (t.id === "sites") {                          // built on change (Enter or leaving the field), not per keystroke
+    document.querySelector("input[name=stacking][value=custom]").checked = true;
+    return;
+  }
+  if (t.id === "mxene" || t.name === "termination") {   // another layer count: back to a preset, the sheet's a
+    if (radio("stacking") === "custom") document.querySelector("input[name=stacking][value=ABC]").checked = true;
+    $("mxene_a").value = "";
+    oSiteState();
+  }
+  if (t.id === "metal") $("metal_a").value = "";
   if (t.name === "plane_part") { if (state.planes) { state.plane = 0; loadPlanes(); } return; }
   clearRelaxed();
-  // The MACE settings change the build only through stacking = auto (the model name once it is committed, below).
-  if (!RELAX_IDS.includes(t.id) || (["head", "dispersion"].includes(t.id) && radio("stacking") === "auto")) rebuild();
+  // The MACE settings change the build only through stacking = auto (the model name once it is committed, below);
+  // fixed_layers sets the Selective dynamics flags of the built POSCAR.
+  if (!RELAX_IDS.includes(t.id) || t.id === "fixed_layers" ||
+      (["head", "dispersion"].includes(t.id) && radio("stacking") === "auto")) rebuild();
 });
 $("model").addEventListener("change", () => { if (radio("stacking") === "auto") rebuild(); });
+$("sites").addEventListener("change", () => { clearRelaxed(); rebuild(); });
 
 document.querySelectorAll("[data-view]").forEach((b) =>
   b.addEventListener("click", () => { press("view", b.dataset.view); Viewer.orient(b.dataset.view); }));

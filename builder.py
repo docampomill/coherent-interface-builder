@@ -12,16 +12,22 @@ from pathlib import Path
 import numpy as np
 import openpyxl
 from pymatgen.core import Element, Lattice, Structure
+from pymatgen.io.vasp import Poscar
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
 SPREADSHEET = Path(__file__).resolve().parent / "data" / "MXene_FCC_L12_strain_matrix.xlsx"
 
 DEFAULTS = dict(
-    mxene="V2C",         # MXenes sheet, Formula
-    stacking="ABC",      # ABC = AβC (octahedral), ABA = AβA (trigonal prismatic)
-    mxene_rotation=0,    # degrees about z: 0, or 180 to turn the MXene over in-plane (B ↔ C, AβC → AγB)
+    mxene="V2C",         # bare MXene core (MXenes sheet, Formula without O2); an old name such as Mo2TiC2O2 also works
+    termination="none",  # none, or O on both surfaces
+    stacking="ABC",      # preset ABC = AβC (octahedral), ABA = AβA (trigonal prismatic); auto (lower MACE energy); custom (sites)
+    o_site="fcc",        # O of the presets: fcc hollow (free of the two layers below it), hcp (over the C/N), atop (over the M)
+    sites="",            # stacking = custom: one letter A, B or C per layer, bottom to top, O layers included; starts with A
+    mxene_a=0.0,         # Å, MXene a; 0 = the sheet's (the row with this termination, else the other one)
+    mxene_rotation=0,    # degrees about z: 0, or 180 (B ↔ C, AβC → AγB). Hidden from the forms for now
     vacuum=20.0,         # Å, below the MXene only
     metal="Au",          # Metals sheet, Symbol
+    metal_a=0.0,         # Å, cubic lattice constant of the metal; 0 = the sheet's
     metal_layers=4,      # metal (111) atomic planes
     metal_site="auto",   # A, B or C site of the first metal (111) layer; auto = the one free of the top two MXene layers
     metal_stacking="ABC",  # A → B → C upward (continues an MXene at 0°); ACB = A → C → B (continues one at 180°)
@@ -29,6 +35,7 @@ DEFAULTS = dict(
     shift=[0.0, 0.0],    # Å, in-plane shift of the MXene along x and y; the metal substrate stays
     tol=0.02,            # largest |strain| allowed on the MXene along x and along y
     max_replicas=10,     # largest number of metal replicas tried per direction
+    fixed_layers=2,      # outermost metal layers held fixed (0 to metal_layers): F F F in the interface POSCARs
 )
 
 SITES = {"A": (0, 0), "B": (0, 1 / 3), "C": (1 / 2, 1 / 6)}    # hexagonal A, B, C sites in the a × √3a cell
@@ -66,12 +73,21 @@ def mxene_layers(formula):
     return o + core + o
 
 
+def split_termination(formula):
+    """(core, termination) of an MXene formula: Mo2TiC2O2 → (Mo2TiC2, O), Ti3C2 → (Ti3C2, none)."""
+    m = re.fullmatch(r"(.+[CN]\d*)O2", formula)
+    return (m[1], "O") if m else (formula, "none")
+
+
 def read_spreadsheet(path=SPREADSHEET):
+    """MXenes keyed by bare core, with a and source per termination ("none", "O") as the sheet has them; metals."""
     book = openpyxl.load_workbook(path, read_only=True, data_only=True)
     mxenes, metals = {}, {}
-    for f, family, termination, a, source, *_ in book["MXenes"].iter_rows(min_row=3, values_only=True):
+    for f, family, _, a, source, *_ in book["MXenes"].iter_rows(min_row=3, values_only=True):
         if f and isinstance(a, (int, float)) and mxene_layers(str(f)):
-            mxenes[f] = dict(formula=f, family=family, termination=termination, a=float(a), source=source)
+            core, termination = split_termination(str(f))
+            row = mxenes.setdefault(core, dict(formula=core, family=family, a={}, source={}))
+            row["a"][termination], row["source"][termination] = float(a), source
     for symbol, name, structure, a, a111, source, *_ in book["Metals"].iter_rows(min_row=3, values_only=True):
         if symbol and isinstance(a, (int, float)) and re.fullmatch(r"[A-Z][a-z]?(3[A-Z][a-z]?)?", symbol):
             if not isinstance(a111, (int, float)) or abs(a111 - a / math.sqrt(2)) > 1e-3:
@@ -86,34 +102,85 @@ MXENES, METALS = read_spreadsheet()
 SHA256 = hashlib.sha256(SPREADSHEET.read_bytes()).hexdigest()
 
 
-def mxene_cell(mxene, stacking, rotation=0, vacuum=DEFAULTS["vacuum"]):
-    """Conventional (orthogonal) a × √3a × c cell of a spreadsheet MXene, vacuum only below, top layer at z = c.
-    Returns (Structure with a "layer" site property, layers, sites, heights above the bottom layer, c)."""
-    if stacking not in ("ABC", "ABA"):
-        raise ValueError("stacking is ABC, ABA or auto")
-    row = MXENES[mxene]
-    a = row["a"]
-    layers = mxene_layers(row["formula"])
+def mxene_sheet(p):
+    """(core, termination, layers, sheet a, sheet row) of inputs p; an old name such as Mo2TiC2O2 sets termination O."""
+    core, termination = p["mxene"], p["termination"]
+    if core not in MXENES:
+        core, named = split_termination(core)
+        termination = "O" if named == "O" else termination
+    if core not in MXENES:
+        raise ValueError(f"{p['mxene']} is not an MXene of {SPREADSHEET.name}")
+    if termination not in ("none", "O"):
+        raise ValueError("termination is none or O")
+    a = MXENES[core]["a"]
+    used = termination if termination in a else next(iter(a))            # the other termination's a, if need be
+    return core, termination, mxene_layers(core + ("O2" if termination == "O" else "")), a[used], used
 
-    # AβC: sites cycle A → B → C; AβA: metals on one site, C/N on the next. O sits on the site free of its two
-    # nearest layers. Labels are then shifted (a rigid in-plane translation) so the bottom layer is on A.
-    # Turning the MXene 180° about z keeps A and swaps B ↔ C: (0, 1/3) → (0, -1/3) ≡ (1/2, 1/6).
+
+def preset_sites(layers, stacking, o_site="fcc"):
+    """Site string of a preset. AβC (ABC): sites cycle A → B → C; AβA (ABA): metals on one site, C/N on the next.
+    O on the fcc hollow (the site free of the M below it and the C/N below that), the hcp hollow (over the C/N) or
+    atop (over the M). Then shifted (a rigid in-plane translation) so the bottom layer is on A."""
+    if stacking not in ("ABC", "ABA"):
+        raise ValueError("stacking is ABC, ABA, auto or custom")
+    if o_site not in ("fcc", "hcp", "atop"):
+        raise ValueError("o_site is fcc, hcp or atop")
     core = [i for i, e in enumerate(layers) if e != "O"]
     centre = (core[0] + core[-1]) // 2
     sites = [None if e == "O" else "ABC"[(i - centre) % 3] if stacking == "ABC" else "B" if e in ("C", "N") else "A"
              for i, e in enumerate(layers)]
+    on = lambda m, x: {"fcc": ({"A", "B", "C"} - {m, x}).pop(), "hcp": x, "atop": m}[o_site]
     if layers[0] == "O":
-        sites[0] = ({"A", "B", "C"} - {sites[1], sites[2]}).pop()
+        sites[0] = on(sites[1], sites[2])
     if layers[-1] == "O":
-        sites[-1] = ({"A", "B", "C"} - {sites[-2], sites[-3]}).pop()
+        sites[-1] = on(sites[-2], sites[-3])
     k = "ABC".index(sites[0])
-    sites = ["ABC"[("ABC".index(s) - k) % 3] for s in sites]
+    return "".join("ABC"[("ABC".index(s) - k) % 3] for s in sites)
+
+
+def check_sites(layers, sites):
+    """ValueError unless sites is one letter A, B or C per layer, starts with A (the reference) and puts no M or C/N
+    layer straight over the one below it (O may sit atop its M)."""
+    name = "".join(e if e in ("C", "N", "O") else "M" for e in layers)
+    if len(sites) != len(layers) or set(sites) - set("ABC"):
+        raise ValueError(f"sites needs {len(layers)} letters A, B or C, one per layer ({name}, bottom to top)")
+    if sites[0] != "A":
+        raise ValueError("sites starts with A: the bottom layer is the reference")
+    for i in range(1, len(sites)):
+        if sites[i] == sites[i - 1] and "O" not in (layers[i], layers[i - 1]):
+            raise ValueError(f"sites: layers {i} and {i + 1} ({layers[i - 1]}, {layers[i]}) are both on {sites[i]}, "
+                             "one straight over the other")
+
+
+def o_sites_of(layers, sites):
+    """{"bottom": …, "top": …}: fcc, hcp or atop for each O layer of a site string (empty without O)."""
+    name = lambda o, m, x: "atop" if sites[o] == sites[m] else "hcp" if sites[o] == sites[x] else "fcc"
+    return {**({"bottom": name(0, 1, 2)} if layers[0] == "O" else {}),
+            **({"top": name(-1, -2, -3)} if layers[-1] == "O" else {})}
+
+
+def mxene_cell(layers, sites, a, rotation=0, vacuum=DEFAULTS["vacuum"]):
+    """Conventional (orthogonal) a × √3a × c cell of an MXene (layers bottom → top, a site string from preset_sites
+    or the user), vacuum only below, top layer at z = c.
+    Returns (Structure with a "layer" site property, sites, heights above the bottom layer, c)."""
+    check_sites(layers, sites)
+    sites = list(sites)
+    # Turning the MXene 180° about z keeps A and swaps B ↔ C: (0, 1/3) → (0, -1/3) ≡ (1/2, 1/6).
     if rotation == 180:
         sites = [{"A": "A", "B": "C", "C": "B"}[s] for s in sites]
 
+    hollow = BOND_MO**2 - a**2 / 3
     heights = [0.0]                                    # above the bottom layer, Å
-    for lower, upper in zip(layers, layers[1:]):
-        heights.append(heights[-1] + (math.sqrt(BOND_MO**2 - a**2 / 3) if "O" in (lower, upper) else D_MX * a))
+    for lower, upper, s0, s1 in zip(layers, layers[1:], sites, sites[1:]):
+        if "O" not in (lower, upper):
+            step = D_MX * a
+        elif s0 == s1:                                 # O atop its M: the bond is vertical
+            step = BOND_MO
+        elif hollow > 0:                               # O on a hollow: in-plane distance a/√3 to its three M
+            step = math.sqrt(hollow)
+        else:
+            raise ValueError(f"a = {a} Å leaves no room for a {BOND_MO} Å M–O bond on a hollow site")
+        heights.append(heights[-1] + step)
 
     c = heights[-1] + vacuum                           # top layer sits exactly at z = c
     lattice = Lattice.orthorhombic(a, np.sqrt(3) * a, c)
@@ -125,36 +192,83 @@ def mxene_cell(mxene, stacking, rotation=0, vacuum=DEFAULTS["vacuum"]):
             coords.append([(x + dx) % 1, (y + dy) % 1, (vacuum + h) / c])
             layer.append(i)
     structure = Structure(lattice, species, coords, to_unit_cell=False, site_properties={"layer": layer})
-    return structure, layers, sites, heights, c
+    return structure, sites, heights, c
+
+
+def fixed_atoms(layers, n_mx, n_metal, fixed_layers):
+    """Indices of the atoms in the outermost fixed_layers metal layers (layer index: MXene below n_mx, then metal)."""
+    return np.flatnonzero(np.asarray(layers) >= n_mx + n_metal - fixed_layers) if fixed_layers else np.array([], int)
+
+
+def poscar_order(structure):
+    """Atom indices in interface-POSCAR order: the MXene first, then the metal, each sorted by element as
+    get_sorted_structure does (stable, so the order within an element is kept)."""
+    parts = structure.site_properties["part"]
+    return sorted(range(len(structure)), key=lambda k: (parts[k] != "mxene", structure[k].specie.X))
+
+
+def interface_poscar(structure, fixed=(), title=""):
+    """POSCAR text of an interface Structure (with its "part" site property): MXene atoms first, then the metal,
+    so an element of both parts appears twice in the species line; the comment line gives the atom ranges.
+    Selective dynamics: F F F on the atoms `fixed` (indices in structure order), T T T on the others."""
+    order = poscar_order(structure)
+    n_mx = structure.site_properties["part"].count("mxene")
+    flags = np.ones((len(structure), 3), bool)
+    flags[np.asarray(fixed, int)] = False
+    comment = f"{title} | MXene: atoms 1-{n_mx} | metal: atoms {n_mx + 1}-{len(structure)}"
+    s = Structure.from_sites([structure[k] for k in order])
+    poscar = Poscar(s, comment=comment.strip(" |"))
+    poscar.selective_dynamics = flags[order].tolist()  # set after: the constructor drops an all-T T T block
+    return poscar.get_str()
 
 
 def build(inputs):
     """inputs: dict, missing keys take DEFAULTS. Returns (interface Structure, outputs dict).
-    stacking = auto takes the MXene stacking (AβC or AβA) of lower MACE energy (relax.stacking_energies)."""
+    stacking = auto takes the MXene preset (AβC or AβA) of lower MACE energy (relax.stacking_energies); custom takes
+    the site string `sites` (given sites without a stacking also mean custom)."""
     p = {**DEFAULTS, **inputs}
-    if p["mxene"] not in MXENES or p["metal"] not in METALS:
-        raise ValueError(f"{p['mxene']} or {p['metal']} is not a row of {SPREADSHEET.name}")
+    p["sites"] = (p["sites"] or "").strip().upper()
+    if p["sites"] and "stacking" not in inputs:
+        p["stacking"] = "custom"
+    if p["metal"] not in METALS:
+        raise ValueError(f"{p['metal']} is not a metal of {SPREADSHEET.name}")
     if p["metal_site"] not in ("auto", *SITES) or p["metal_stacking"] not in NEXT:
         raise ValueError("metal_site is auto, A, B or C; metal_stacking is ABC or ACB")
     if p["mxene_rotation"] not in (0, 180):
         raise ValueError("mxene_rotation is 0 or 180")
-    if p["stacking"] not in ("ABC", "ABA", "auto"):
-        raise ValueError("stacking is ABC, ABA or auto")
+    if p["stacking"] not in ("ABC", "ABA", "auto", "custom"):
+        raise ValueError("stacking is ABC, ABA, auto or custom")
+    if p["stacking"] == "custom" and not p["sites"]:
+        raise ValueError("stacking = custom needs sites, one letter A, B or C per layer")
+    if p["mxene_a"] < 0 or p["metal_a"] < 0:
+        raise ValueError("mxene_a and metal_a are positive (Å), or 0 for the spreadsheet's")
+    if not 0 <= p["fixed_layers"] <= p["metal_layers"] or p["fixed_layers"] != int(p["fixed_layers"]):
+        raise ValueError(f"fixed_layers is a whole number from 0 to metal_layers ({p['metal_layers']})")
 
     # ---------------- MXene: conventional (orthogonal) cell, vacuum only below ----------------
+    core, termination, layers, a_sheet, a_row = mxene_sheet(p)
+    p.update(mxene=core, termination=termination)
+    formula = core + ("O2" if termination == "O" else "")
+    row = MXENES[core]
+    a = p["mxene_a"] or a_sheet
     auto = None
     if p["stacking"] == "auto":                        # MACE on the free MXene; imported here so plain builds need no MACE
         import relax
         auto = json.loads(json.dumps(relax.stacking_energies(   # a copy: the cached result must not change
-            p["mxene"], *(p.get(k, relax.DEFAULTS[k]) for k in ("model", "head", "dispersion")))))
-    stacking = auto["chosen"] if auto else p["stacking"]
-    row = MXENES[p["mxene"]]
-    a = row["a"]
-    mxene, layers, sites, heights, c = mxene_cell(p["mxene"], stacking, p["mxene_rotation"], p["vacuum"])
+            core, termination, p["o_site"], a, *(p.get(k, relax.DEFAULTS[k]) for k in ("model", "head", "dispersion")))))
+        site_string = auto["sites"][auto["chosen"]]
+    elif p["stacking"] == "custom":
+        site_string = p["sites"]
+    else:
+        site_string = preset_sites(layers, p["stacking"], p["o_site"])
+    check_sites(layers, site_string)
+    presets = {s: preset_sites(layers, s, p["o_site"]) for s in ("ABC", "ABA")}
+    stacking = next((s for s, v in presets.items() if v == site_string), "custom")    # a typed preset is that preset
+    mxene, sites, heights, c = mxene_cell(layers, site_string, a, p["mxene_rotation"], p["vacuum"])
 
     # ---------------- Metal: conventional cubic cell from its space group ----------------
     metal_row = METALS[p["metal"]]
-    a_m = metal_row["a"]
+    a_m = p["metal_a"] or metal_row["a"]
     symbol, number = SPACE_GROUP[metal_row["structure"]]
     if metal_row["structure"] == "FCC":                # metal at 4a, 4 atoms
         metal = Structure.from_spacegroup(symbol, Lattice.cubic(a_m), [metal_row["symbol"]], [[0, 0, 0]])
@@ -166,7 +280,7 @@ def build(inputs):
     # ---------------- Metal (111) as stacked hexagonal layers, in the same a × √3a form as the MXene ----------------
     # The [1-10], [11-2], [111] supercell is orthogonal and right-handed, so an orthorhombic lattice with the same
     # fractional coordinates is the cubic crystal rotated to x ∥ [1-10], y ∥ [11-2], z ∥ [111]: 3 layers, 8 atoms each.
-    a111, d111 = metal_row["a111"], a_m / math.sqrt(3)
+    a111, d111 = a_m / math.sqrt(2), a_m / math.sqrt(3)
     rotated = metal.copy()
     rotated.make_supercell(ORIENT)
     frac = np.round(rotated.frac_coords, 8) % 1           # rounded: -1e-17 must wrap to 0, not to 1
@@ -209,7 +323,7 @@ def build(inputs):
 
     # ---------------- Location: metal (111) on MXene (0001), metal [1-10] along x ----------------
     gap, shift, n_layers = p["gap"], p["shift"], p["metal_layers"]
-    first = ({"A", "B", "C"} - {sites[-1], sites[-2]}).pop() if p["metal_site"] == "auto" else p["metal_site"]
+    first = sorted({"A", "B", "C"} - {sites[-1], sites[-2]})[0] if p["metal_site"] == "auto" else p["metal_site"]
     metal_sites = [first]
     while len(metal_sites) < n_layers:
         metal_sites.append(nxt[metal_sites[-1]])
@@ -247,6 +361,7 @@ def build(inputs):
                           site_properties={"layer": layer, "part": part})
 
     # ---------------- Outputs ----------------
+    fixed = fixed_atoms(layer, len(layers), n_layers, int(p["fixed_layers"]))
     z = interface.cart_coords[:, 2]
     stack = []
     for i in range(len(layers) + n_layers):
@@ -263,21 +378,25 @@ def build(inputs):
         rotation[1] *= -1
     outputs = dict(
         inputs=p,
-        mxene=dict(**row, stacking=stacking, rotation=p["mxene_rotation"], layers=layers, sites=sites,
+        mxene=dict(formula=formula, core=core, family=row["family"],
+                   termination=termination, a=r(a), a_sheet=a_sheet, a_row=core + ("O2" if a_row == "O" else ""),
+                   source=row["source"][a_row], stacking=stacking, o_site=p["o_site"], o_sites=o_sites_of(layers, site_string),
+                   sites_string="".join(sites),
+                   presets=presets, rotation=p["mxene_rotation"], layers=layers, sites=sites,
                    cell=[r(a), r(np.sqrt(3) * a), r(c)], strained_cell=[r(a_s), r(b_s), r(c)],
                    matrix=(np.diag([turn * a_s, turn * b_s, c]).round(4) + 0.0).tolist(),  # strained cell vectors, interface frame
                    thickness=r(heights[-1]), **({"stacking_auto": auto} if auto else {})),
-        metal=dict(**metal_row, space_group=f"{symbol} ({number})", layers=n_layers, d111=r(d111),
+        metal=dict(**{**metal_row, "a": r(a_m), "a111": r(a111)}, a_sheet=metal_row["a"], space_group=f"{symbol} ({number})", layers=n_layers, d111=r(d111),
                    orientation="(111) ∥ MXene (0001), [1-10] ∥ x, [11-2] ∥ y", stacking=p["metal_stacking"],
                    sites=metal_sites, cell=[r(v) for v in oriented.lattice.abc],
                    matrix=np.round(a_m * rotation.T + 0.0, 6).tolist()),         # cubic cell vectors, interface frame
-        match=dict(x=dict(mxene=mx_x, metal=m_x, length=r(box_x), strain=r(eps_x, 6)),
+        supercell=dict(x=dict(mxene=mx_x, metal=m_x, length=r(box_x), strain=r(eps_x, 6)),
                    y=dict(mxene=mx_y, metal=m_y, length=r(box_y), strain=r(eps_y, 6))),
-        interface=dict(formula=interface.composition.formula, n_atoms=len(interface), box=[r(box_x), r(box_y), r(z_top)],
-                       layers=stack),
+        interface=dict(formula=interface.composition.formula, n_atoms=len(interface), n_atoms_mxene=part.count("mxene"),
+                       fixed_atoms=len(fixed), box=[r(box_x), r(box_y), r(z_top)], layers=stack),
         spreadsheet=dict(file=SPREADSHEET.name, sha256=SHA256),
-        files={"POSCAR": interface.get_sorted_structure().to(fmt="poscar"),
-               f"POSCAR_{p['mxene']}": mxene.to(fmt="poscar"),
+        files={"POSCAR": interface_poscar(interface, fixed, f"{formula} / {p['metal']}(111)"),
+               f"POSCAR_{formula}": mxene.to(fmt="poscar"),
                f"POSCAR_{p['metal']}": metal.to(fmt="poscar")},
     )
     return interface, outputs
@@ -289,4 +408,4 @@ if __name__ == "__main__":
     for name, text in outputs["files"].items():
         Path(name).write_text(text)
     Path("outputs.json").write_text(json.dumps(outputs, indent=2) + "\n")
-    print(outputs["interface"]["formula"], outputs["match"])
+    print(outputs["interface"]["formula"], outputs["supercell"])

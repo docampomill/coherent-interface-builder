@@ -25,7 +25,7 @@ DEFAULTS = dict(
     dispersion=False,          # add D3(BJ)
     fmax=0.01,                 # eV/Å
     max_steps=500,             # FIRE steps
-    fixed_layers=2,            # outermost metal layers held fixed
+    fixed_layers=builder.DEFAULTS["fixed_layers"],   # outermost metal layers held fixed
     relax_cell=True,           # relax a, b and γ; c stays fixed
     single_point=False,        # MACE energy and forces of the built structure, no ionic relaxation (relax_cell ignored)
     work_of_adhesion=False,    # rigid work of separation, and work of adhesion (relaxed parts) unless single_point
@@ -59,15 +59,18 @@ def calculator(model, head, dispersion):
 
 
 @functools.lru_cache(maxsize=64)
-def stacking_energies(mxene, model, head, dispersion):
-    """MACE energies of the free-standing MXene (no metal) in AβC and AβA: each ionically relaxed (FIRE, fixed cell
-    at the spreadsheet a, 20 Å vacuum) in its a × √3a cell. Both cells hold the same atoms, so the energies compare
-    directly; the lower one is "chosen". Used by builder.build for stacking = auto."""
+def stacking_energies(mxene, termination, o_site, a, model, head, dispersion):
+    """MACE energies of the free-standing MXene core `mxene` (no metal; O on both sides with termination O, on
+    o_site) in the AβC and AβA presets: each ionically relaxed (FIRE, fixed cell at a, 20 Å vacuum) in its a × √3a
+    cell. Both cells hold the same atoms, so the energies compare directly; the lower one is "chosen", and "sites"
+    gives each preset's site string. Used by builder.build for stacking = auto."""
+    layers = builder.mxene_layers(mxene + ("O2" if termination == "O" else ""))
+    sites = {s: builder.preset_sites(layers, s, o_site) for s in ("ABC", "ABA")}
     with auto_lock:
         calc = calculator(model, head, dispersion)
         energies, converged, n_steps = {}, {}, {}
         for stacking in ("ABC", "ABA"):
-            structure = builder.mxene_cell(mxene, stacking, vacuum=AUTO_VACUUM)[0]
+            structure = builder.mxene_cell(layers, sites[stacking], a, vacuum=AUTO_VACUUM)[0]
             atoms = Atoms([s.species_string for s in structure], positions=structure.cart_coords,
                           cell=structure.lattice.matrix, pbc=True)
             atoms.calc = calc
@@ -79,8 +82,9 @@ def stacking_energies(mxene, model, head, dispersion):
     per_fu = {s: round(e / n_fu, 6) for s, e in energies.items()}
     return dict(chosen=min(energies, key=energies.get), energies={s: round(e, 6) for s, e in energies.items()},
                 per_formula_unit=per_fu, delta_per_formula_unit=round(per_fu["ABA"] - per_fu["ABC"], 6),
+                sites=sites, termination=termination, o_site=o_site, a=a,
                 converged=converged, n_steps=n_steps, n_atoms=len(atoms), model=model, head=head, dispersion=dispersion,
-                method=f"free-standing MXene, ionic relaxation (FIRE, fmax {AUTO_FMAX} eV/Å) at the spreadsheet a")
+                method=f"free-standing MXene, ionic relaxation (FIRE, fmax {AUTO_FMAX} eV/Å) at a = {a} Å")
 
 
 def version(package):
@@ -97,8 +101,7 @@ def interface_atoms(structure, n_mx, n_metal, p):
     atoms = Atoms([s.species_string for s in structure], positions=structure.cart_coords,
                   cell=structure.lattice.matrix, pbc=True)
     atoms.set_array("layer", layers)
-    fixed = np.flatnonzero(layers >= max(n_mx, n_mx + n_metal - p["fixed_layers"]))   # top metal layers only
-    atoms.set_constraint(FixAtoms(indices=fixed))
+    atoms.set_constraint(FixAtoms(indices=builder.fixed_atoms(layers, n_mx, n_metal, int(p["fixed_layers"]))))
     atoms.calc = calculator(p["model"], p["head"], p["dispersion"])
     return atoms
 
@@ -200,7 +203,8 @@ def relax(inputs, progress=None, should_stop=None):
     outputs["relaxation"] = result
     if not p["single_point"]:                          # a single point would only repeat the built structure
         outputs["comparison"] = compare(structure, relaxed)
-        outputs["files"]["POSCAR_relaxed"] = relaxed.get_sorted_structure().to(fmt="poscar")
+        outputs["files"]["POSCAR_relaxed"] = builder.interface_poscar(
+            relaxed, fixed, f"{outputs['mxene']['formula']} / {outputs['metal']['symbol']}(111), relaxed")
     return relaxed, outputs
 
 
@@ -268,9 +272,8 @@ def compare(initial, relaxed, top=15):
                          slide=r(np.linalg.norm(d[on, :2].mean(axis=0))),     # mean in-plane displacement
                          mean_displacement=r(dr[on].mean())))
 
-    tagged = relaxed.copy(site_properties={"atom": list(range(len(relaxed)))})
     poscar = np.empty(len(relaxed), dtype=int)                                # atom number in POSCAR_relaxed, from 1
-    poscar[tagged.get_sorted_structure().site_properties["atom"]] = np.arange(1, len(relaxed) + 1)
+    poscar[builder.poscar_order(relaxed)] = np.arange(1, len(relaxed) + 1)
     largest = [dict(atom=int(poscar[k]), species=relaxed[k].species_string, layer=int(layers[k]), part=str(parts[k]),
                     displacement=[r(v) for v in d[k]], norm=r(dr[k])) for k in np.argsort(-dr, kind="stable")[:top]]
 
